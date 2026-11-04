@@ -288,7 +288,7 @@ function cacheDrop(prefix) {
 }
 
 // Bumped on every deploy so browsers revalidate the HTML shell cheaply.
-const APP_BUILD = '2026-10-26-upersona4';
+const APP_BUILD = '2026-11-05-summary1';
 const HTML_CACHE_CONTROL = 'private, max-age=0, must-revalidate';
 let _hasUsers = false, _appHTML = null, _setupHTML = null;
 
@@ -311,7 +311,7 @@ const CONTINUE_PROMPT = 'Your previous reply was cut off part-way through by a n
 
 // Bump this whenever SCHEMA_SQL changes; existing databases pick the change up
 // on the next cold start instead of needing a manual migration.
-const SCHEMA_VERSION = '9';
+const SCHEMA_VERSION = '10';
 
 // NOTE: d1.exec() requires exactly one statement per line.
 const SCHEMA_SQL = [
@@ -343,6 +343,9 @@ const SCHEMA_SQL = [
   // its connection (see generationStatus).
   `CREATE TABLE IF NOT EXISTS active_generations (bot_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, group_id TEXT NOT NULL, state TEXT NOT NULL, error TEXT, updated_at INTEGER);`,
   `CREATE INDEX IF NOT EXISTS idx_ag_session ON active_generations (session_id);`,
+  // One row per chat: the summary job that chat last ran, so any tab can show
+  // that it is running and pick up the result (see summaryStatus).
+  `CREATE TABLE IF NOT EXISTS summary_jobs (session_id TEXT PRIMARY KEY, state TEXT NOT NULL, error TEXT, started_at INTEGER, updated_at INTEGER);`,
   `CREATE INDEX IF NOT EXISTS idx_ak_mode ON api_keys (key_mode, is_primary);`,
 ].join('\n');
 
@@ -1804,6 +1807,70 @@ async function runRegenJob(db, job) {
   });
 }
 
+// -- SUMMARY JOBS -----------------------------------------------------
+/* Summarising used to run inside the request that asked for it: one
+   non-streaming call that can take a couple of minutes, in a Worker with 10 ms
+   of CPU and nothing to keep it alive once the browser went away. It was cut
+   off part-way, and the summary was simply never saved. It now runs as a job:
+   the request only queues it (see triggerSummarize), the STREAMER object runs
+   it from an alarm, and summary_jobs says how it is going. */
+
+// A 'running' row older than this is a job that died without saying so. Long
+// enough for several keys to each take their full LLM_TOTAL_TIMEOUT_MS.
+const SUMMARY_STALE_MS = 8 * 60_000;
+
+function markSummary(db, sid, state, error = null) {
+  return db.run('UPDATE summary_jobs SET state = ?, error = ?, updated_at = ? WHERE session_id = ?',
+    [state, error ? String(error).slice(0, 500) : null, Date.now(), sid]).catch(() => {});
+}
+
+async function runSummarizeJob(db, sid) {
+  try {
+    const [cfg, mem] = await Promise.all([loadKeysAndGen(db), getMem(sid, db, null)]);
+    const cnt    = Math.max(1, Math.min(mem.summarize_count ?? 30, 200));
+    const lastTs = mem.last_summarized_timestamp ?? 0;
+
+    let rows = await db.all(
+      'SELECT * FROM chat_history WHERE session_id = ? AND is_main = 1 AND timestamp > ? ORDER BY timestamp DESC LIMIT ?',
+      [sid, lastTs, cnt]
+    );
+    if (rows.length === 0 && lastTs > 0) {
+      await db.update('memory_state', { session_id: sid }, { last_summarized_timestamp: 0 });
+      rows = await db.all(
+        'SELECT * FROM chat_history WHERE session_id = ? AND is_main = 1 ORDER BY timestamp DESC LIMIT ?',
+        [sid, cnt]
+      );
+    }
+    if (rows.length === 0) { await markSummary(db, sid, 'done'); return; }
+
+    rows.reverse();
+    const lid   = rows[rows.length - 1].timestamp;
+    const lines = rows.map(r => r.role.toUpperCase() + ': ' + r.content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()).join('\n');
+    const old   = (mem.include_old_summary && mem.current_summary)
+      ? 'Previous summary:\n' + mem.current_summary + '\n\n' : '';
+
+    const messages = [
+      { role: 'system', content: 'Summarize the chat history concisely. Keep key facts, decisions, names, and context. Use the previous generated summarize to add with your summarize to create a consistant summarize that both contain the previous chat history that are summarized and new chat history.' },
+      { role: 'user',   content: old + 'Messages:\n\n' + lines },
+    ];
+
+    const resultText   = await executeLLM(cfg.apiKeys, messages, 'summarize', 'none', false, null);
+    const cleanSummary = resultText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    if (!cleanSummary) throw new Error('The model returned an empty summary');
+
+    // the summary and "done" land together, so nobody reads done without it
+    await db.d1.batch([
+      db.d1.prepare('UPDATE memory_state SET current_summary = ?, last_summarized_timestamp = ? WHERE session_id = ?')
+        .bind(cleanSummary, lid, sid),
+      db.d1.prepare("UPDATE summary_jobs SET state = 'done', error = NULL, updated_at = ? WHERE session_id = ?")
+        .bind(Date.now(), sid),
+    ]);
+  } catch (e) {
+    cacheDrop('cfg');            // a broken key should be re-read next time
+    await markSummary(db, sid, 'error', e.message);
+  }
+}
+
 async function finishGeneration(db, job, ctx) {
   const r = job.kind === 'regen' ? await runRegenJob(db, job) : await runSendJob(db, job);
   if (r.json) return jsonResponse(r.json, r.status ?? 200);
@@ -1856,6 +1923,20 @@ export class ChatStreamer {
       }
     }
 
+    /* A summary is queued here and run from alarm(). An alarm belongs to the
+       object, not to whoever asked: it runs with nobody connected, gets the
+       object's 30 s of CPU and up to 15 minutes of wall time, and is retried if
+       the object is torn down mid-run - none of which a request has. The job
+       stays in storage until it has finished, so a retry has it to run again.
+       Summaries use their own object ('sum:' + chat), so this alarm never
+       displaces the stream watchdog below. */
+    if (new URL(request.url).pathname === '/summarize') {
+      const { sid } = await request.json();
+      await this.state.storage.put('sumjob', { sid, at: Date.now() });
+      await this.state.storage.setAlarm(Date.now());
+      return new Response('queued', { status: 202 });
+    }
+
     const job = await request.json();
     const db  = new DB(this.env.DB);
     // Watchdog: should this object be evicted mid-reply, the alarm still fires
@@ -1866,6 +1947,12 @@ export class ChatStreamer {
 
   async alarm() {
     const db = new DB(this.env.DB);
+    const sumjob = await this.state.storage.get('sumjob').catch(() => null);
+    if (sumjob) {
+      await runSummarizeJob(db, sumjob.sid);      // never throws: failure is recorded
+      await this.state.storage.delete('sumjob');
+      return;
+    }
     await db.run("UPDATE active_generations SET state = 'stalled', updated_at = ? WHERE state = 'running' AND updated_at < ?",
       [Date.now(), Date.now() - STALL_AFTER_MS]).catch(() => {});
   }
@@ -2235,6 +2322,7 @@ case 'logout': {
           at.mem      = stmts.push(db.d1.prepare(MEM_PAIR_SQL).bind(sid)) - 1;
           at.sessions = stmts.push(db.d1.prepare('SELECT id, label, persona_id, user_persona_id, created_at FROM chat_sessions ORDER BY created_at')) - 1;
           at.key      = stmts.push(db.d1.prepare(CHAT_KEY_SQL)) - 1;
+          at.sum      = stmts.push(db.d1.prepare("SELECT session_id FROM summary_jobs WHERE state = 'running' AND started_at > ?").bind(Date.now() - SUMMARY_STALE_MS)) - 1;
           if (!upersonas) at.upersonas = stmts.push(db.d1.prepare(UPERSONAS_SQL)) - 1;
           at.user     = stmts.push(db.d1.prepare('SELECT username FROM users WHERE id = ? LIMIT 1').bind(userId)) - 1;
           at.pins     = stmts.push(db.d1.prepare('SELECT * FROM sketchboard WHERE session_id = ? ORDER BY created_at DESC').bind(sid)) - 1;
@@ -2273,6 +2361,7 @@ case 'logout': {
             user_personas:      upersonas,
             current_user_persona_id: curSess?.user_persona_id ?? null,
             chat_model:         res[at.key].results?.[0] ?? null,
+            summarizing:        (res[at.sum].results ?? []).map(r => r.session_id),
             memory:             mem,
             csrf_token:         sessionDoc.csrf_token,
             session_id:         sid,
@@ -2328,53 +2417,58 @@ case 'logout': {
         }
 
         case 'triggerSummarize': {
-          const [cfg, mem] = await Promise.all([
-            loadKeysAndGen(db),
-            getMem(sid, db, ctx),
-          ]);
-          const apiKeys = cfg.apiKeys;
-          const cnt    = Math.max(1, Math.min(mem.summarize_count ?? 30, 200));
-          const lastTs = mem.last_summarized_timestamp ?? 0;
-
-          let rows = await db.all(
-            'SELECT * FROM chat_history WHERE session_id = ? AND is_main = 1 AND timestamp > ? ORDER BY timestamp DESC LIMIT ?',
-            [sid, lastTs, cnt]
+          /* Queues the job and answers at once; the browser follows it through
+             summaryStatus. The upsert only takes the row when no live job holds
+             it, so two tabs (or an auto-summary racing the Regenerate button)
+             cannot start two summaries of the same chat. */
+          const now = Date.now();
+          const took = await db.run(
+            `INSERT INTO summary_jobs (session_id, state, error, started_at, updated_at) VALUES (?, 'running', NULL, ?, ?)
+             ON CONFLICT(session_id) DO UPDATE SET state = 'running', error = NULL, started_at = excluded.started_at, updated_at = excluded.updated_at
+             WHERE summary_jobs.state != 'running' OR summary_jobs.started_at < ?`,
+            [sid, now, now, now - SUMMARY_STALE_MS]
           );
-          if (rows.length === 0 && lastTs > 0) {
-            await db.update('memory_state', { session_id: sid }, { last_summarized_timestamp: 0 });
-            rows = await db.all(
-              'SELECT * FROM chat_history WHERE session_id = ? AND is_main = 1 ORDER BY timestamp DESC LIMIT ?',
-              [sid, cnt]
-            );
+          if (!took?.meta?.changes) return jsonResponse({ started: true, already: true });
+
+          if (env.STREAMER) {
+            try {
+              const stub = env.STREAMER.get(env.STREAMER.idFromName('sum:' + sid));
+              const r = await stub.fetch('https://streamer/summarize', { method: 'POST', body: JSON.stringify({ sid }) });
+              if (!r.ok) throw new Error('Durable Object answered ' + r.status);
+            } catch (e) {
+              await markSummary(db, sid, 'error', e.message);
+              return errResponse('Could not start the summary: ' + e.message, 500);
+            }
+          } else {
+            /* No object bound: best effort. waitUntil gives it about 30 s after
+               this answer, which a long summary can outlive - bind STREAMER. */
+            ctx.waitUntil(runSummarizeJob(db, sid));
           }
-          if (rows.length === 0) return jsonResponse({ success: true, summary: mem.current_summary ?? '' });
+          return jsonResponse({ started: true });
+        }
 
-          rows.reverse();
-          const lid   = rows[rows.length - 1].timestamp;
-          const lines = rows.map(r => r.role.toUpperCase() + ': ' + r.content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()).join('\n');
-          const old   = (mem.include_old_summary && mem.current_summary)
-            ? 'Previous summary:\n' + mem.current_summary + '\n\n' : '';
-
-          const messages = [
-            { role: 'system', content: 'Summarize the chat history concisely. Keep key facts, decisions, names, and context. Use the previous generated summarize to add with your summarize to create a consistant summarize that both contain the previous chat history that are summarized and new chat history.' },
-            { role: 'user',   content: old + 'Messages:\n\n' + lines },
-          ];
-          
-          let resultText;
-          try {
-            // No client signal: a summary that is already running should finish and be
-            // saved even if the user navigates away mid-request.
-            resultText = await executeLLM(apiKeys, messages, 'summarize', 'none', false, null);
-          } catch (e) {
-            return errResponse(e.message, 500);
-          }
-          
-          const cleanSummary = resultText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-
-          await db.update('memory_state', { session_id: sid }, {
-            current_summary: cleanSummary, last_summarized_timestamp: lid,
+        // How the summary jobs of the given chats are doing. A finished one
+        // comes back with the summary it wrote.
+        case 'summaryStatus': {
+          const ids = (Array.isArray(body.session_ids) ? body.session_ids : [])
+            .filter(x => typeof x === 'string' && x.length <= 100).slice(0, 30);
+          if (!ids.length) return jsonResponse({ jobs: [] });
+          const rows = await db.all(
+            `SELECT j.session_id, j.state, j.error, j.started_at, j.updated_at, m.current_summary
+               FROM summary_jobs j LEFT JOIN memory_state m ON m.session_id = j.session_id
+              WHERE j.session_id IN (${ids.map(() => '?').join(', ')})`, ids);
+          const stale = Date.now() - SUMMARY_STALE_MS;
+          const jobs = rows.map(r => {
+            const dead = r.state === 'running' && (r.started_at ?? 0) < stale;
+            if (dead) markSummary(db, r.session_id, 'error', 'The summary stopped without finishing. Try again.');
+            return {
+              session_id: r.session_id,
+              state:   dead ? 'error' : r.state,
+              error:   dead ? 'The summary stopped without finishing. Try again.' : r.error,
+              summary: r.state === 'done' ? (r.current_summary ?? '') : undefined,
+            };
           });
-          return jsonResponse({ success: true, summary: cleanSummary });
+          return jsonResponse({ jobs });
         }
 
         // What became of the newest reply in this session. A browser whose
@@ -2913,6 +3007,7 @@ case 'testKey': {
               db.d1.prepare('DELETE FROM chat_history WHERE session_id = ?').bind(sessionId),
               db.d1.prepare('DELETE FROM memory_state WHERE session_id = ?').bind(sessionId),
               db.d1.prepare('DELETE FROM sketchboard WHERE session_id = ?').bind(sessionId),
+              db.d1.prepare('DELETE FROM summary_jobs WHERE session_id = ?').bind(sessionId),
               db.d1.prepare('DELETE FROM chat_sessions WHERE id = ?').bind(sessionId),
             ]);
             cacheDrop('shape:' + sessionId);
@@ -2986,6 +3081,7 @@ case 'testKey': {
             db.d1.prepare('DELETE FROM chat_history'),
             db.d1.prepare('DELETE FROM memory_state'),
             db.d1.prepare('DELETE FROM sketchboard'),
+            db.d1.prepare('DELETE FROM summary_jobs'),
             db.d1.prepare('DELETE FROM personas'),
             db.d1.prepare('DELETE FROM user_personas'),
             db.d1.prepare('DELETE FROM api_keys'),
@@ -8075,6 +8171,39 @@ html{ font-size:calc(16px * var(--ui-scale)) }
 :root[data-glass="on"] .qm-item.is-on{ background:color-mix(in oklab, var(--accent) 16%, transparent) }
 #qm-menu{ border-radius:calc(var(--radius) * 1.2); overflow:hidden }
 
+/* ── SUMMARY TAG ─────────────────────────────────────────────────────────
+   Floats just under the header of the chat being summarized, and on that
+   chat's row in the lists. Both are always in the page and only switch a
+   class, so they leave as smoothly as they arrive. */
+.sum-tag{ position:absolute; z-index:20; left:50%; top:calc(var(--hdr-h,4rem) + 10px);
+  display:flex; align-items:center; gap:7px; padding:6px 13px 6px 10px;
+  border-radius:var(--radius-pill,9999px); font-size:12px; font-weight:600; white-space:nowrap;
+  color:var(--text); background:var(--surface);
+  box-shadow:inset 0 0 0 1px var(--border), var(--shadow-lg);
+  opacity:0; visibility:hidden; pointer-events:none; transform:translate(-50%,-8px) scale(.94);
+  transition:opacity .2s ease, transform .22s ease, visibility 0s linear .22s }
+.sum-tag.is-on{ opacity:1; visibility:visible; transform:translate(-50%,0) scale(1);
+  transition:opacity .22s ease, transform .32s cubic-bezier(.2,.9,.3,1.25), visibility 0s }
+.sum-tag svg{ width:14px; height:14px; flex-shrink:0; color:var(--accent); animation:sum-spin 1s linear infinite }
+.sum-chip{ display:inline-flex; align-items:center; gap:4px; vertical-align:middle; flex-shrink:0;
+  max-width:0; opacity:0; overflow:hidden; white-space:nowrap; padding:0; margin-left:0;
+  font-size:10px; font-weight:600; line-height:16px; color:var(--accent); background:var(--accent-soft);
+  border-radius:var(--radius-pill,9999px);
+  transition:max-width .3s ease, opacity .2s ease, padding .3s ease, margin .3s ease }
+.sum-chip.is-on{ max-width:10rem; opacity:1; padding:0 7px 0 5px; margin-left:6px }
+.sum-chip svg{ width:10px; height:10px; flex-shrink:0; animation:sum-spin 1s linear infinite }
+@keyframes sum-spin{ to{ transform:rotate(360deg) } }
+@media (prefers-reduced-motion:reduce){
+  .sum-tag, .sum-tag.is-on{ transform:translate(-50%,0) }
+  .sum-tag svg, .sum-chip svg{ animation-duration:2.5s }
+}
+:root[data-wallpaper]:not([data-glass="on"]) .sum-tag{ background:color-mix(in oklab, var(--surface) 92%, transparent) }
+:root[data-glass="on"] .sum-tag{
+  background:var(--glass-read);
+  backdrop-filter:blur(var(--glass-blur)) saturate(var(--glass-sat));
+  -webkit-backdrop-filter:blur(var(--glass-blur)) saturate(var(--glass-sat));
+  box-shadow:inset 0 1px 0 var(--glass-rim), inset 0 0 0 1px var(--glass-hair), var(--glass-drop) }
+
 /* ── quick model switch ───────────────────────────────────────────────── */
 .qm-label{ display:block; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:11rem }
 .qm-menu{ width:min(320px, calc(100vw - 16px)) }
@@ -8367,6 +8496,7 @@ body::before{content:'';position:fixed;inset:0;z-index:-1;pointer-events:none;
   <div id="summarize-banner" class="absolute top-16 left-0 right-0 bg-accent text-onaccent text-xs py-2 flex items-center justify-center space-x-2 hf z-20">
     <i data-lucide="loader" class="w-3 h-3 animate-spin"></i><span>Summarizing Memory...</span>
   </div>
+  <div id="sum-tag" class="sum-tag" role="status" aria-live="polite" aria-hidden="true"><i data-lucide="loader" class="sum-spin"></i><span>Summarizing memory&hellip;</span></div>
   <div id="load-more-banner" class="absolute top-16 left-0 right-0 bg-surface-2 text-dim text-xs py-2 flex items-center justify-center space-x-2 hf z-20">
     <i data-lucide="loader" class="w-3 h-3 animate-spin"></i><span>Loading older messages...</span>
   </div>
@@ -9892,7 +10022,16 @@ var I18N = { vi: {
   'That provider returned no models': 'Nhà cung cấp này không trả về model nào',
   'No chat endpoint yet. Add one in API Endpoints first.': 'Chưa có kết nối API để chat. Thêm một cái ở mục Kết nối API trước.',
   'The active endpoint changed. Open the list again.': 'Kết nối đang dùng vừa thay đổi. Mở lại danh sách nhé.',
-  'Pick a model': 'Chọn một model'
+  'Pick a model': 'Chọn một model',
+  /* summaries run as a job now */
+  'Summarizing memory…': 'Đang tóm tắt trí nhớ…',
+  'Summarizing': 'Đang tóm tắt',
+  'Summary updated!': 'Đã tóm tắt xong!',
+  'Summary updated': 'Đã tóm tắt xong',
+  'Summarize failed': 'Tóm tắt thất bại',
+  'This chat is already being summarized': 'Đoạn chat này đang được tóm tắt rồi',
+  'The summary stopped without finishing. Try again.': 'Tóm tắt bị dừng giữa chừng. Thử lại nhé.',
+  'The model returned an empty summary': 'Model trả về bản tóm tắt trống'
 } };
 
 /* Everything a reader typed, or the AI wrote, lives inside one of these - and
@@ -10216,6 +10355,8 @@ function applyBootstrap(d){
     S.userPersonas = Array.isArray(d.user_personas) ? d.user_personas : [];
     S.currentUserPersonaId = d.current_user_persona_id || null;
     S.chatModel = d.chat_model || null;
+    /* running on the server, plus anything this browser was still waiting on */
+    (d.summarizing || []).concat(sumSaved()).forEach(id => SUM.running.add(id));
     S.memory=d.memory||{}; S.sessions=d.sessions||[];
     S.msgs=d.messages||[]; S.hasMore=!!d.has_more;
     S.pins=Array.isArray(d.pins)?d.pins:[];
@@ -10231,6 +10372,7 @@ function applyBootstrap(d){
     renderAllMessages(); scrollToBottom();
     renderSketchboard();
     renderSessionRail();          // after S.sessions exists, not before
+    paintSummaryTags(); pollSummaries(1500);
     resumeFollowIfRunning();
     // API keys and personas load lazily when their modal opens (see openModal).
 }
@@ -11267,7 +11409,7 @@ const LG = (function(){
           + '#global-dropdown,#think-picker,#toast,.modal-content,'
           /* the model menu is the same kind of floating list, and the picked
              half of the Bot | User switch is an accent pill like the others */
-          + '#qm-menu,.seg-btn.is-on';
+          + '#qm-menu,.seg-btn.is-on,#sum-tag';
   const cache=new Map();
   /* what currently wears a filter, so it can be taken back off. Without this a
      nav item you have moved away from keeps its chip: the element stops
@@ -14679,17 +14821,96 @@ async function saveEdit(id,isBot){
     refreshMsgEl(id);
 }
 
-async function triggerSummarize(){
-    $('summarize-banner').classList.remove('hf');lucide.createIcons();
-    const res=await api('triggerSummarize');
-    $('summarize-banner').classList.add('hf');
-    if(res.summary){$('memory-summary-ta').value=res.summary;S.memory.current_summary=res.summary;}
-    toast(res.error?'Summarize failed: '+res.error:'Summary updated!');
+/* ── SUMMARIES ──────────────────────────────────────────────────────────
+   A summary is a job on the server (see triggerSummarize there): asking for
+   one only queues it. This follows every chat with a job running, tags that
+   chat while it runs - the floating tag on the chat itself, a chip on its row
+   in the chat lists - and puts the usual pill up when it lands, whichever chat
+   you are looking at by then. */
+/* var, not const: updateHeader paints the tag and can run before this line has. */
+var SUM = { running: new Set(), timer: 0, busy: false };
+
+function triggerSummarize(){ return startSummary(true); }
+function triggerSummarizeSilent(){ return startSummary(false); }
+
+async function startSummary(fromButton){
+    const sid = S.session;
+    if(SUM.running.has(sid)){ if(fromButton) toast('This chat is already being summarized'); return; }
+    setSummarizing(sid, true);
+    const res = await api('triggerSummarize');
+    if(!res || res.error){
+        setSummarizing(sid, false);
+        toast(t('Summarize failed') + ': ' + srvErr((res && res.error) || 'Network error'), 6000);
+        return;
+    }
+    pollSummaries(1500);
 }
-async function triggerSummarizeSilent(){
-    $('summarize-banner').classList.remove('hf');lucide.createIcons();
-    await api('triggerSummarize');
-    $('summarize-banner').classList.add('hf');
+
+/* The chats waiting on a summary are also kept in this browser, the way a
+   reply survives the tab closing: shut the tab mid-summary, come back after it
+   has finished, and the pill still turns up - the server only knows the job is
+   done, not that nobody has been told. */
+function sumSaved(){ try{ return JSON.parse(localStorage.getItem('rp_sum_pending') || '[]'); }catch(e){ return []; } }
+function sumSave(){ try{ localStorage.setItem('rp_sum_pending', JSON.stringify(Array.from(SUM.running))); }catch(e){} }
+
+function setSummarizing(sid, on){
+    if(on) SUM.running.add(sid); else SUM.running.delete(sid);
+    sumSave();
+    paintSummaryTags();
+}
+
+function pollSummaries(delay){
+    clearTimeout(SUM.timer);
+    if(!SUM.running.size) return;
+    SUM.timer = setTimeout(checkSummaries, delay || 2500);
+}
+
+async function checkSummaries(){
+    if(SUM.busy || !SUM.running.size) return;
+    SUM.busy = true;
+    let res;
+    try{ res = await api('summaryStatus', {session_ids: Array.from(SUM.running)}); }
+    finally{ SUM.busy = false; }
+    /* a failed poll is a network blip, not a verdict: ask again later */
+    if(!res || res.error || !Array.isArray(res.jobs)){ pollSummaries(5000); return; }
+
+    const known = new Set();
+    res.jobs.forEach(function(j){
+        known.add(j.session_id);
+        if(j.state === 'running' || !SUM.running.has(j.session_id)) return;
+        setSummarizing(j.session_id, false);
+        const here  = j.session_id === S.session;
+        const label = (S.sessions.find(s => s.id === j.session_id) || {}).label || j.session_id;
+        if(j.state === 'done'){
+            if(here && typeof j.summary === 'string'){
+                S.memory.current_summary = j.summary;
+                const ta = $('memory-summary-ta'); if(ta) ta.value = j.summary;
+            }
+            toast(here ? t('Summary updated!') : t('Summary updated') + ': ' + label, 3200);
+        } else {
+            toast(t('Summarize failed') + (here ? '' : ' (' + label + ')') + ': ' + srvErr(j.error || ''), 6000);
+        }
+    });
+    /* a chat that was deleted takes its job with it */
+    Array.from(SUM.running).forEach(id => { if(!known.has(id)) setSummarizing(id, false); });
+    pollSummaries(2500);
+}
+
+/* Both kinds of tag are always in the page and only switch a class, so they
+   animate out as well as in. */
+function paintSummaryTags(){
+    if(!SUM) return;
+    const tag = $('sum-tag');
+    if(tag){
+        const on = SUM.running.has(S.session);
+        tag.classList.toggle('is-on', on);
+        tag.setAttribute('aria-hidden', on ? 'false' : 'true');
+    }
+    document.querySelectorAll('[data-sum-chip]').forEach(el => el.classList.toggle('is-on', SUM.running.has(el.dataset.sumChip)));
+}
+function sumChip(id){
+    return '<span class="sum-chip' + (SUM.running.has(id) ? ' is-on' : '') + '" data-sum-chip="' + esc(id) + '">'
+        + '<i data-lucide="loader" class="sum-spin"></i>' + esc(t('Summarizing')) + '</span>';
 }
 async function saveSummaryEdit(){
     const val=$('memory-summary-ta').value;
@@ -14771,7 +14992,7 @@ function renderSessionRail(){
     return \`<div class="group relative rounded-lg \${cur?'bg-accent-soft':'hover:bg-surface-3'} transition-colors">
       <button onclick="switchSession('\${esc(s.id)}')" style="padding-right:3.5rem"
               class="w-full text-left px-2.5 py-2 rounded-lg">
-        <span class="block text-xs font-medium truncate \${cur?'text-main':'text-body'}">\${esc(s.label||s.id)}</span>
+        <span class="flex items-center min-w-0"><span class="text-xs font-medium truncate \${cur?'text-main':'text-body'}">\${esc(s.label||s.id)}</span>\${sumChip(s.id)}</span>
       </button>
       <span class="opacity-0 group-hover:opacity-100 transition-opacity"
             style="position:absolute;top:50%;right:6px;transform:translateY(-50%);display:flex;gap:2px">
@@ -14793,7 +15014,7 @@ function renderSessionsList(){
         const div=document.createElement('div');
         div.className=\`border \${cur?'border-2 border-accent bg-accent-soft':'border-line opacity-70 hover:opacity-100'} rounded-lg p-3 sm:p-4 relative cursor-pointer group hover:border-accent transition-[background-color,border-color,color,box-shadow,scale]\`;
         div.innerHTML=\`\${cur?'<span class="absolute top-2 right-2 bg-accent text-onaccent text-[10px] px-1.5 py-0.5 rounded">'+t('Current')+'</span>':''}
-            <h5 class="font-medium text-xs sm:text-sm mb-1 pr-12">\${esc(sess.label||sess.id)}</h5>
+            <h5 class="font-medium text-xs sm:text-sm mb-1 pr-12">\${esc(sess.label||sess.id)}\${sumChip(sess.id)}</h5>
             \${!cur?\`<div class="absolute top-2 right-2 flex space-x-1 sm:space-x-2">
                 <button onclick="event.stopPropagation();renameSession('\${sess.id}')"class="p-1 text-dim hover:text-info"><i data-lucide="edit-2"class="w-3.5 h-3.5"></i></button>
                 <button onclick="event.stopPropagation();deleteSession('\${sess.id}')"class="p-1 text-dim hover:text-danger"><i data-lucide="trash-2"class="w-3.5 h-3.5"></i></button>
@@ -15178,6 +15399,7 @@ function updateHeader(){
     const label = S.sessions.find(s => s.id === S.session)?.label || S.session;
     const up = activeUserPersona();
     setMarquee($('header-sess'), up ? label + ' - ' + up.name : label);
+    paintSummaryTags();          // the tag belongs to whichever chat is open
 }
 
 /* One line that scrolls, slowly, when it does not fit - and only then. The
