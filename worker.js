@@ -660,7 +660,11 @@ async function buildCtx(sid, userMsg, db, beforeTs = null, ctx = null) {
 
   const msgs = [];
   if (sysParts.length > 0) msgs.push({ role: 'system', content: sysParts.join('\n\n') });
-  if (mem.current_summary) msgs.push({ role: 'system', content: 'Previous summary:\n' + mem.current_summary });
+  /* The memory is a log appended batch by batch (see SUMMARY_PROMPT). One line
+     says how to read it; it is sent with every request, so it stays short. */
+  if (mem.current_summary) msgs.push({ role: 'system', content:
+    'Memory of earlier events (canon, oldest first; later notes override earlier ones; the last NOW is where the story stood):\n\n'
+    + mem.current_summary });
 
   history.reverse();
   for (const h of history) {
@@ -1013,7 +1017,8 @@ if (isThinking(key.model) && provider !== 'gemini') {
         }
       } else {
         // Summarize mode: Keep it very standard (Matching your PHP line 301)
-        body.max_tokens = 2048;
+        // room for detailed entries; a reply cut short loses the end of a batch
+        body.max_tokens = 4096;
         body.temperature = 0.8;
         // NEVER send reasoning_effort or penalties during summarization for Groq
       }
@@ -1824,44 +1829,86 @@ function markSummary(db, sid, state, error = null) {
     [state, error ? String(error).slice(0, 500) : null, Date.now(), sid]).catch(() => {});
 }
 
+/* The memory is a log that only grows. Each run writes entries for the
+   messages since the last run, and those entries are appended to what is
+   already there - the model never rewrites the old memory, so nothing in it
+   can be compressed away or lost to a truncated reply. Showing it the old
+   memory (include_old_summary) is only so it does not repeat it and keeps names
+   and facts consistent. */
+/* Written for roleplay continuity under a tight budget. The memory rides along
+   with every chat request, so every word of it costs the chat a word of
+   history - a bloated memory pushes recent messages out of context and the
+   bot forgets anyway. So it asks for dense notes: every fact the story needs,
+   in as few words as they fit in, and only what changed. "Now" is always
+   written, so the newest one is where the story stands. */
+const SUMMARY_PROMPT = `You keep the memory of a long roleplay. The AI cannot see old messages; your memory is all it has of them, and it is sent with every reply, so it must be complete but dense: maximum facts, minimum words.
+
+Write memory for the NEW MESSAGES only - it is appended after the EXISTING MEMORY (if given, reference only: never repeat it).
+
+Format - terse notes, not prose; skip a section if nothing new belongs in it, except NOW:
+EVENTS: chronological, one short line per beat - who did what to whom, where, result. Note time skips.
+CHANGED: only what changed or was revealed - per character: location, clothes/looks, injuries, items held, mood, what they know or want; new characters (name, look, role); relationships (and why); places, objects, rules, lore, backstory.
+KEY LINES: at most 3 short quotes worth keeping word for word (promises, confessions, threats).
+OPEN: promises, plans, unanswered questions, pending consequences.
+NOW: where the story stops - place, time, who is present and where, what is happening, the last line and who said it.
+
+Rules: names not "user"/"AI"; same language as the chat; keep names and nicknames exact; no filler, no adjectives that carry no fact, no restating; never invent - unclear means "unclear". Output only the notes.`;
+
 async function runSummarizeJob(db, sid) {
   try {
-    const [cfg, mem] = await Promise.all([loadKeysAndGen(db), getMem(sid, db, null)]);
+    const [cfg, mem, sess, personas, upersonas] = await Promise.all([
+      loadKeysAndGen(db), getMem(sid, db, null),
+      db.get('SELECT persona_id, user_persona_id FROM chat_sessions WHERE id = ? LIMIT 1', [sid]),
+      db.all('SELECT * FROM personas ORDER BY id'),
+      db.all(UPERSONAS_SQL),
+    ]);
     const cnt    = Math.max(1, Math.min(mem.summarize_count ?? 30, 200));
     const lastTs = mem.last_summarized_timestamp ?? 0;
 
-    let rows = await db.all(
-      'SELECT * FROM chat_history WHERE session_id = ? AND is_main = 1 AND timestamp > ? ORDER BY timestamp DESC LIMIT ?',
+    /* The OLDEST unsummarised messages first. Taking the newest and marking
+       them done skipped everything between them and the previous run whenever
+       more than cnt had piled up - holes in a memory that is meant to be whole.
+       What is left over is picked up by the next run. */
+    const rows = (await db.all(
+      'SELECT role, content, timestamp FROM chat_history WHERE session_id = ? AND is_main = 1 AND timestamp > ? ORDER BY timestamp ASC LIMIT ?',
       [sid, lastTs, cnt]
-    );
-    if (rows.length === 0 && lastTs > 0) {
-      await db.update('memory_state', { session_id: sid }, { last_summarized_timestamp: 0 });
-      rows = await db.all(
-        'SELECT * FROM chat_history WHERE session_id = ? AND is_main = 1 ORDER BY timestamp DESC LIMIT ?',
-        [sid, cnt]
-      );
+    )).map(r => ({ ...r, content: r.content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim() }));
+    // nothing new since the last run: the memory is already complete
+    if (!rows.length) { await markSummary(db, sid, 'done'); return; }
+    const lid = rows[rows.length - 1].timestamp;
+    const said = rows.filter(r => r.content);
+    if (!said.length) {
+      await db.d1.batch([
+        db.d1.prepare('UPDATE memory_state SET last_summarized_timestamp = ? WHERE session_id = ?').bind(lid, sid),
+        db.d1.prepare("UPDATE summary_jobs SET state = 'done', error = NULL, updated_at = ? WHERE session_id = ?").bind(Date.now(), sid),
+      ]);
+      return;
     }
-    if (rows.length === 0) { await markSummary(db, sid, 'done'); return; }
 
-    rows.reverse();
-    const lid   = rows[rows.length - 1].timestamp;
-    const lines = rows.map(r => r.role.toUpperCase() + ': ' + r.content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim()).join('\n');
+    // Lines carry the characters' names, so the entries can too.
+    const bot      = personas.find(p => p.id === sess?.persona_id) ?? personas[0] ?? null;
+    const up       = pickUserPersona(bot, sess?.user_persona_id, upersonas);
+    const botName  = bot?.name || 'Character';
+    const userName = up?.name || 'User';
+    const lines = said.map(r => (r.role === 'user' ? userName : botName) + ': ' + r.content).join('\n\n');
     const old   = (mem.include_old_summary && mem.current_summary)
-      ? 'Previous summary:\n' + mem.current_summary + '\n\n' : '';
+      ? 'EXISTING MEMORY (reference only - do not repeat any of it):\n' + mem.current_summary + '\n\n' : '';
+    const who   = `"${userName}" is the user's character. "${botName}" is the character the AI plays (its replies may also voice other characters).\n\n`;
 
     const messages = [
-      { role: 'system', content: 'Summarize the chat history concisely. Keep key facts, decisions, names, and context. Use the previous generated summarize to add with your summarize to create a consistant summarize that both contain the previous chat history that are summarized and new chat history.' },
-      { role: 'user',   content: old + 'Messages:\n\n' + lines },
+      { role: 'system', content: SUMMARY_PROMPT },
+      { role: 'user',   content: who + old + 'NEW MESSAGES:\n\n' + lines + '\n\nWrite the memory notes for the NEW MESSAGES now.' },
     ];
 
-    const resultText   = await executeLLM(cfg.apiKeys, messages, 'summarize', 'none', false, null);
-    const cleanSummary = resultText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
-    if (!cleanSummary) throw new Error('The model returned an empty summary');
+    const resultText = await executeLLM(cfg.apiKeys, messages, 'summarize', 'none', false, null);
+    const entries    = resultText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    if (!entries) throw new Error('The model returned an empty summary');
+    const memory = mem.current_summary?.trim() ? mem.current_summary.trimEnd() + '\n\n' + entries : entries;
 
-    // the summary and "done" land together, so nobody reads done without it
+    // the memory and "done" land together, so nobody reads done without it
     await db.d1.batch([
       db.d1.prepare('UPDATE memory_state SET current_summary = ?, last_summarized_timestamp = ? WHERE session_id = ?')
-        .bind(cleanSummary, lid, sid),
+        .bind(memory, lid, sid),
       db.d1.prepare("UPDATE summary_jobs SET state = 'done', error = NULL, updated_at = ? WHERE session_id = ?")
         .bind(Date.now(), sid),
     ]);
