@@ -311,7 +311,7 @@ const CONTINUE_PROMPT = 'Your previous reply was cut off part-way through by a n
 
 // Bump this whenever SCHEMA_SQL changes; existing databases pick the change up
 // on the next cold start instead of needing a manual migration.
-const SCHEMA_VERSION = '10';
+const SCHEMA_VERSION = '11';
 
 // NOTE: d1.exec() requires exactly one statement per line.
 const SCHEMA_SQL = [
@@ -371,6 +371,10 @@ const MIGRATIONS = [
   `ALTER TABLE personas ADD COLUMN user_persona_id TEXT`,
   // NULL = whatever the bot is set to; otherwise this chat's own pick.
   `ALTER TABLE chat_sessions ADD COLUMN user_persona_id TEXT`,
+  // A Regenerate of the memory is built here, batch by batch, before it goes live.
+  `ALTER TABLE summary_jobs ADD COLUMN rebuild INTEGER DEFAULT 0`,
+  `ALTER TABLE summary_jobs ADD COLUMN draft TEXT`,
+  `ALTER TABLE summary_jobs ADD COLUMN draft_ts INTEGER DEFAULT 0`,
 ];
 
 function ensureSchema(db) {
@@ -749,7 +753,7 @@ async function loadKeysAndGen(db) {
    những câu trả lời hoàn toàn bình thường. Vẫn để dưới STREAM_FIRST_BYTE_MS
    (90s) để tầng stream mới là chỗ quyết định cuối cùng. */
 const LLM_HEADER_TIMEOUT_MS = 60_000;
-const LLM_TOTAL_TIMEOUT_MS  = 120_000; // non-streaming calls (summarize)
+const LLM_TOTAL_TIMEOUT_MS  = 240_000; // non-streaming calls (summarize)
 
 /* Thử lại những lỗi đáng thử lại: hết giờ khi chưa nhận được byte nào, 429,
    hoặc 5xx. Lỗi 4xx thì không - request sai thì gửi lại vẫn sai y hệt.
@@ -1018,17 +1022,23 @@ if (isThinking(key.model) && provider !== 'gemini') {
       } else {
         // Summarize mode: Keep it very standard (Matching your PHP line 301)
         // room for detailed entries; a reply cut short loses the end of a batch
-        body.max_tokens = 4096;
+        body.max_tokens = gen?.summarizeMaxTokens || 4096;
         body.temperature = 0.8;
         // NEVER send reasoning_effort or penalties during summarization for Groq
       }
 
-const res = await fetchLLM(
+let res = await fetchLLM(
         url,
         { method: 'POST', headers, body: JSON.stringify(body) },
         stream ? LLM_HEADER_TIMEOUT_MS : LLM_TOTAL_TIMEOUT_MS,
         signal
       );
+      /* 8192/16000 output tokens is more than many models allow (Groq, small
+         Gemma/Llama...), and they answer 400. Retry once at the old 4096. */
+      if (!res.ok && mode !== 'chat' && (res.status === 400 || res.status === 422) && body.max_tokens > 4096) {
+        body.max_tokens = 4096;
+        res = await fetchLLM(url, { method: 'POST', headers, body: JSON.stringify(body) }, LLM_TOTAL_TIMEOUT_MS, signal);
+      }
       if (!res.ok) { 
         let errorBody = '';
         try { errorBody = await readBodyWithTimeout(res, ERROR_BODY_TIMEOUT_MS); }
@@ -1822,7 +1832,7 @@ async function runRegenJob(db, job) {
 
 // A 'running' row older than this is a job that died without saying so. Long
 // enough for several keys to each take their full LLM_TOTAL_TIMEOUT_MS.
-const SUMMARY_STALE_MS = 8 * 60_000;
+const SUMMARY_STALE_MS = 14 * 60_000;
 
 function markSummary(db, sid, state, error = null) {
   return db.run('UPDATE summary_jobs SET state = ?, error = ?, updated_at = ? WHERE session_id = ?',
@@ -1841,49 +1851,151 @@ function markSummary(db, sid, state, error = null) {
    bot forgets anyway. So it asks for dense notes: every fact the story needs,
    in as few words as they fit in, and only what changed. "Now" is always
    written, so the newest one is where the story stands. */
-const SUMMARY_PROMPT = `You keep the memory of a long roleplay. The AI cannot see old messages; your memory is all it has of them, and it is sent with every reply, so it must be complete but dense: maximum facts, minimum words.
 
-Write memory for the NEW MESSAGES only - it is appended after the EXISTING MEMORY (if given, reference only: never repeat it).
+/* Notes for the NEW messages only; they are appended to the memory. The
+   memory rides along with every chat request, but the context is large, so
+   completeness matters more than brevity. NOW is always written, so the
+   newest one is where the story stands. */
+const SUMMARY_PROMPT = `You keep the memory of a long roleplay. The AI cannot see old messages; your notes are all it will ever have of them. Write so that someone who never read the chat could continue it faithfully.
 
-Format - terse notes, not prose; skip a section if nothing new belongs in it, except NOW:
-EVENTS: chronological, one short line per beat - who did what to whom, where, result. Note time skips.
-CHANGED: only what changed or was revealed - per character: location, clothes/looks, injuries, items held, mood, what they know or want; new characters (name, look, role); relationships (and why); places, objects, rules, lore, backstory.
-KEY LINES: at most 3 short quotes worth keeping word for word (promises, confessions, threats).
+Write notes for the NEW MESSAGES only. They are appended after the EXISTING MEMORY (if given: reference only, never repeat it). CHARACTER DEFINITIONS, if given, are already known to the AI: do not copy them, only record what the story adds or changes.
+
+Be complete and concrete, not terse. Keep how things happened, not just that they happened. Skip a section if nothing new belongs in it, except NOW.
+
+EVENTS: in order, one or two sentences per beat: who did what to whom, where, how, and how it felt (key sensory or emotional detail). Note time skips.
+CHARACTERS: a NEW character gets a full entry: name, look, personality, way of speaking, background, role, how they met the others. A KNOWN character gets only what changed or was revealed: location, clothes or looks, injuries, items held, mood, goals, what they now know. Always record deaths, departures, and anyone switching sides.
+RELATIONSHIPS & SECRETS: how relationships moved and why; secrets, lies, and exactly who knows what and who does not.
+WORLD: new places, objects, rules, lore, powers, backstory.
+STYLE: tone, genre, point of view, writing style, and any out-of-character wishes the user stated about how the story should go.
+KEY LINES: at most 3 short quotes worth keeping word for word (promises, confessions, threats, pet names).
 OPEN: promises, plans, unanswered questions, pending consequences.
-NOW: where the story stops - place, time, who is present and where, what is happening, the last line and who said it.
+CORRECTION: only if the new messages contradict the existing memory (a retcon, a fix, something misremembered): what was wrong and what is true now.
+NOW: a full, precise picture of where the story stops: place, time, atmosphere; every character present with where they are, what they wear, their mood and what they are doing; what just happened and what is about to happen; the last one or two lines of dialogue word for word, and who said them.
 
-Rules: names not "user"/"AI"; same language as the chat; keep names and nicknames exact; no filler, no adjectives that carry no fact, no restating; never invent - unclear means "unclear". Output only the notes.`;
+Rules: use names, never "user" or "AI"; write in the language of the chat; keep names and nicknames exact; section labels in English exactly as written; never invent - unclear means "unclear". Output only the notes.`;
 
+/* The memory is never shortened for size: the context is large enough.
+   Every so often the OLDER part is cleaned: trivial beats and information
+   later events made outdated are removed, everything that still matters is
+   kept with its detail. The newest batches are never touched. */
+const KEEP_RECENT = 4;     // newest batches, always kept word for word
+const PRUNE_EVERY = 4;     // clean the older part once this many new batches pile up
+const MEM_SEP     = '\n\n=====\n\n';
+const PRUNE_END   = 'END OF MEMORY';
+
+const PRUNE_PROMPT = `You curate the long-term memory of a roleplay. Below is the OLDER part of that memory; newer notes follow it and are not your concern. Your job is to REMOVE what no longer matters - NOT to shorten or summarise. Length is not a problem: the AI has a very large context.
+
+Keep, with its detail and original wording:
+- every event that shaped the story or the characters, with how it happened and how it felt;
+- what makes each character who they are: look, personality, way of speaking, history, what they want;
+- how each relationship developed; secrets, lies, who knows and who does not;
+- promises, rules agreed on, physical changes, important objects, places that still matter;
+- running jokes, pet names, habits, recurring phrases, key quotes;
+- the story's style and the user's stated wishes;
+- anything later notes might refer back to.
+
+Remove only:
+- small talk and trivial beats that nothing afterwards depends on;
+- states that later notes in this text replaced: an old location, old outfit, old mood, a plan already carried out, every old NOW - keep only the latest version of each fact;
+- threads that were fully resolved and will not matter again;
+- exact repetitions. Apply every CORRECTION and drop the wrong version.
+
+When unsure, KEEP it. Never turn a kept scene into a one-line headline. Never invent.
+
+Organise the result - section labels in English exactly as written, everything under them in the language of the input:
+HISTORY: the story in order, scene by scene, keeping the detail of each kept scene.
+CHARACTERS:
+RELATIONSHIPS & SECRETS:
+WORLD:
+STYLE:
+KEY LINES:
+OPEN: only what is still unresolved.
+Do not write a NOW section - the newer notes hold it.
+
+Finish with a final line that says exactly: ${PRUNE_END}`;
+
+async function pruneMemory(apiKeys, memory) {
+  const parts = memory.split(MEM_SEP);
+  if (parts.length <= KEEP_RECENT + PRUNE_EVERY) return memory;
+  const keep = parts.slice(-KEEP_RECENT);
+  const old  = parts.slice(0, -KEEP_RECENT).join('\n\n');
+  try {
+    const raw = (await executeLLM(apiKeys, [
+      { role: 'system', content: PRUNE_PROMPT },
+      { role: 'user',   content: 'OLDER MEMORY:\n\n' + old + '\n\nClean it now.' },
+    ], 'summarize', 'none', false, null, { summarizeMaxTokens: 16000 }))
+      .replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    const end = raw.lastIndexOf(PRUNE_END);
+    if (end === -1) return memory;                  // reply cut off before the end: keep everything
+    const out = raw.slice(0, end).trim();
+    const ok = out.length > old.length * 0.35       // removed details, not the story
+            && out.length < old.length * 1.15       // did not pad it out either
+            && /\bHISTORY\b/.test(out) && /\bCHARACTERS\b/.test(out);
+    return ok ? [out, ...keep].join(MEM_SEP) : memory;
+  } catch {
+    return memory;                                  // cleaning is optional, never destructive
+  }
+}
+/* One batch of a summary job. Returns true when more messages are left, so the
+   caller runs the next batch (each batch is its own alarm in the STREAMER
+   object, so a long chat never runs into one alarm's time limit).
+
+   Two kinds of job:
+   - normal (the automatic one): adds notes for the messages since the last
+     run to the live memory.
+   - rebuild (the Regenerate button): writes the whole memory again from the
+     first message with the current prompt. It is built up in summary_jobs.draft
+     and only replaces the live memory once the last batch is done, so the chat
+     keeps the old memory until the new one is complete, and a failed rebuild
+     loses nothing. */
 async function runSummarizeJob(db, sid) {
   try {
-    const [cfg, mem, sess, personas, upersonas] = await Promise.all([
+    const [cfg, mem, sess, personas, upersonas, job] = await Promise.all([
       loadKeysAndGen(db), getMem(sid, db, null),
       db.get('SELECT persona_id, user_persona_id FROM chat_sessions WHERE id = ? LIMIT 1', [sid]),
       db.all('SELECT * FROM personas ORDER BY id'),
       db.all(UPERSONAS_SQL),
+      db.get('SELECT rebuild, draft, draft_ts FROM summary_jobs WHERE session_id = ? LIMIT 1', [sid]),
     ]);
-    const cnt    = Math.max(1, Math.min(mem.summarize_count ?? 30, 200));
-    const lastTs = mem.last_summarized_timestamp ?? 0;
+    const rebuild = !!job?.rebuild;
+    const cnt     = Math.max(1, Math.min(mem.summarize_count ?? 30, 200));
+    const base    = rebuild ? (job.draft || '') : (mem.current_summary || '');
+    const lastTs  = rebuild ? (job.draft_ts || 0) : (mem.last_summarized_timestamp ?? 0);
 
-    /* The OLDEST unsummarised messages first. Taking the newest and marking
-       them done skipped everything between them and the previous run whenever
-       more than cnt had piled up - holes in a memory that is meant to be whole.
-       What is left over is picked up by the next run. */
-    const rows = (await db.all(
-      'SELECT role, content, timestamp FROM chat_history WHERE session_id = ? AND is_main = 1 AND timestamp > ? ORDER BY timestamp ASC LIMIT ?',
-      [sid, lastTs, cnt]
-    )).map(r => ({ ...r, content: r.content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim() }));
-    // nothing new since the last run: the memory is already complete
-    if (!rows.length) { await markSummary(db, sid, 'done'); return; }
-    const lid = rows[rows.length - 1].timestamp;
-    const said = rows.filter(r => r.content);
-    if (!said.length) {
-      await db.d1.batch([
-        db.d1.prepare('UPDATE memory_state SET last_summarized_timestamp = ? WHERE session_id = ?').bind(lid, sid),
-        db.d1.prepare("UPDATE summary_jobs SET state = 'done', error = NULL, updated_at = ? WHERE session_id = ?").bind(Date.now(), sid),
+    // Saves the result of this batch. Last batch: memory goes live and the job is done.
+    const save = (memory, ts, more) => {
+      const now = Date.now();
+      if (rebuild && more) {
+        // started_at is moved on too: it is the heartbeat that tells a live job from a dead one
+        return db.run("UPDATE summary_jobs SET draft = ?, draft_ts = ?, started_at = ?, updated_at = ? WHERE session_id = ?",
+          [memory, ts, now, now, sid]);
+      }
+      return db.d1.batch([
+        db.d1.prepare('UPDATE memory_state SET current_summary = ?, last_summarized_timestamp = ? WHERE session_id = ?')
+          .bind(memory || null, ts, sid),
+        more
+          ? db.d1.prepare('UPDATE summary_jobs SET started_at = ?, updated_at = ? WHERE session_id = ?').bind(now, now, sid)
+          : db.d1.prepare("UPDATE summary_jobs SET state = 'done', error = NULL, rebuild = 0, draft = NULL, draft_ts = 0, updated_at = ? WHERE session_id = ?").bind(now, sid),
       ]);
-      return;
+    };
+
+    /* The OLDEST unsummarised messages first, so the memory has no holes.
+       One extra row is read only to know whether another batch follows. */
+    const all = (await db.all(
+      'SELECT role, content, timestamp FROM chat_history WHERE session_id = ? AND is_main = 1 AND timestamp > ? ORDER BY timestamp ASC LIMIT ?',
+      [sid, lastTs, cnt + 1]
+    )).map(r => ({ ...r, content: String(r.content || '').replace(/<think>[\s\S]*?<\/think>/gi, '').trim() }));
+    const more = all.length > cnt;
+    const rows = all.slice(0, cnt);
+
+    if (!rows.length) {                       // caught up
+      if (rebuild) await save(base, lastTs, false);
+      else await markSummary(db, sid, 'done');
+      return false;
     }
+    const lid  = rows[rows.length - 1].timestamp;
+    const said = rows.filter(r => r.content);
+    if (!said.length) { await save(base, lid, more); return more; }
 
     // Lines carry the characters' names, so the entries can too.
     const bot      = personas.find(p => p.id === sess?.persona_id) ?? personas[0] ?? null;
@@ -1891,30 +2003,38 @@ async function runSummarizeJob(db, sid) {
     const botName  = bot?.name || 'Character';
     const userName = up?.name || 'User';
     const lines = said.map(r => (r.role === 'user' ? userName : botName) + ': ' + r.content).join('\n\n');
-    const old   = (mem.include_old_summary && mem.current_summary)
-      ? 'EXISTING MEMORY (reference only - do not repeat any of it):\n' + mem.current_summary + '\n\n' : '';
+    // In a rebuild the "existing memory" is the new one built so far, never the old one.
+    const old   = ((rebuild || mem.include_old_summary) && base.trim())
+      ? 'EXISTING MEMORY (reference only - do not repeat any of it):\n' + base + '\n\n' : '';
     const who   = `"${userName}" is the user's character. "${botName}" is the character the AI plays (its replies may also voice other characters).\n\n`;
+
+    // What the AI already knows about the two characters, so the notes record
+    // what the story adds instead of copying (or contradicting) the definitions.
+    const clip = (s, n) => { s = String(s || '').trim(); return s.length > n ? s.slice(0, n) + ' …' : s; };
+    const aboutUser = userPrompt(bot, up);
+    const defs = [
+      bot?.system_prompt ? `${botName} (the AI's character):\n${clip(bot.system_prompt, 1500)}` : '',
+      aboutUser          ? `${userName} (the user's character):\n${clip(aboutUser, 800)}`       : '',
+    ].filter(Boolean).join('\n\n');
+    const charDefs = defs ? 'CHARACTER DEFINITIONS (reference only - already known, do not copy):\n' + defs + '\n\n' : '';
 
     const messages = [
       { role: 'system', content: SUMMARY_PROMPT },
-      { role: 'user',   content: who + old + 'NEW MESSAGES:\n\n' + lines + '\n\nWrite the memory notes for the NEW MESSAGES now.' },
+      { role: 'user',   content: who + charDefs + old + 'NEW MESSAGES:\n\n' + lines + '\n\nWrite the memory notes for the NEW MESSAGES now.' },
     ];
 
-    const resultText = await executeLLM(cfg.apiKeys, messages, 'summarize', 'none', false, null);
+    const resultText = await executeLLM(cfg.apiKeys, messages, 'summarize', 'none', false, null, { summarizeMaxTokens: 8192 });
     const entries    = resultText.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
     if (!entries) throw new Error('The model returned an empty summary');
-    const memory = mem.current_summary?.trim() ? mem.current_summary.trimEnd() + '\n\n' + entries : entries;
+    let memory = base.trim() ? base.trimEnd() + MEM_SEP + entries : entries;
+    memory = await pruneMemory(cfg.apiKeys, memory);   // cleans the older part now and then
 
-    // the memory and "done" land together, so nobody reads done without it
-    await db.d1.batch([
-      db.d1.prepare('UPDATE memory_state SET current_summary = ?, last_summarized_timestamp = ? WHERE session_id = ?')
-        .bind(memory, lid, sid),
-      db.d1.prepare("UPDATE summary_jobs SET state = 'done', error = NULL, updated_at = ? WHERE session_id = ?")
-        .bind(Date.now(), sid),
-    ]);
+    await save(memory, lid, more);
+    return more;
   } catch (e) {
     cacheDrop('cfg');            // a broken key should be re-read next time
     await markSummary(db, sid, 'error', e.message);
+    return false;
   }
 }
 
@@ -1996,8 +2116,9 @@ export class ChatStreamer {
     const db = new DB(this.env.DB);
     const sumjob = await this.state.storage.get('sumjob').catch(() => null);
     if (sumjob) {
-      await runSummarizeJob(db, sumjob.sid);      // never throws: failure is recorded
-      await this.state.storage.delete('sumjob');
+      const more = await runSummarizeJob(db, sumjob.sid);   // never throws: failure is recorded
+      if (more) await this.state.storage.setAlarm(Date.now());   // next batch, fresh time budget
+      else      await this.state.storage.delete('sumjob');
       return;
     }
     await db.run("UPDATE active_generations SET state = 'stalled', updated_at = ? WHERE state = 'running' AND updated_at < ?",
@@ -2468,12 +2589,16 @@ case 'logout': {
              summaryStatus. The upsert only takes the row when no live job holds
              it, so two tabs (or an auto-summary racing the Regenerate button)
              cannot start two summaries of the same chat. */
+          /* rebuild (the Regenerate button): write the whole memory again from
+             the first message, see runSummarizeJob. */
+          const rebuild = body.rebuild ? 1 : 0;
           const now = Date.now();
           const took = await db.run(
-            `INSERT INTO summary_jobs (session_id, state, error, started_at, updated_at) VALUES (?, 'running', NULL, ?, ?)
-             ON CONFLICT(session_id) DO UPDATE SET state = 'running', error = NULL, started_at = excluded.started_at, updated_at = excluded.updated_at
+            `INSERT INTO summary_jobs (session_id, state, error, started_at, updated_at, rebuild, draft, draft_ts) VALUES (?, 'running', NULL, ?, ?, ?, NULL, 0)
+             ON CONFLICT(session_id) DO UPDATE SET state = 'running', error = NULL, started_at = excluded.started_at, updated_at = excluded.updated_at,
+               rebuild = excluded.rebuild, draft = NULL, draft_ts = 0
              WHERE summary_jobs.state != 'running' OR summary_jobs.started_at < ?`,
-            [sid, now, now, now - SUMMARY_STALE_MS]
+            [sid, now, now, rebuild, now - SUMMARY_STALE_MS]
           );
           if (!took?.meta?.changes) return jsonResponse({ started: true, already: true });
 
@@ -2489,7 +2614,7 @@ case 'logout': {
           } else {
             /* No object bound: best effort. waitUntil gives it about 30 s after
                this answer, which a long summary can outlive - bind STREAMER. */
-            ctx.waitUntil(runSummarizeJob(db, sid));
+            ctx.waitUntil((async () => { while (await runSummarizeJob(db, sid)); })());
           }
           return jsonResponse({ started: true });
         }
@@ -2650,7 +2775,10 @@ case 'logout': {
 
         case 'updateSummary': {
           const summary = (typeof body.summary === 'string' ? body.summary : '').substring(0, 2000089769876987698769876);
-          await db.update('memory_state', { session_id: sid }, { current_summary: summary });
+          // Clearing the memory by hand also resets the marker, so the next
+          // summary rebuilds it from the first message instead of finding nothing.
+          await db.update('memory_state', { session_id: sid },
+            summary.trim() ? { current_summary: summary } : { current_summary: summary, last_summarized_timestamp: 0 });
           return jsonResponse({ success: true });
         }
 
@@ -14884,7 +15012,7 @@ async function startSummary(fromButton){
     const sid = S.session;
     if(SUM.running.has(sid)){ if(fromButton) toast('This chat is already being summarized'); return; }
     setSummarizing(sid, true);
-    const res = await api('triggerSummarize');
+    const res = await api('triggerSummarize', fromButton ? {rebuild: true} : {});
     if(!res || res.error){
         setSummarizing(sid, false);
         toast(t('Summarize failed') + ': ' + srvErr((res && res.error) || 'Network error'), 6000);
