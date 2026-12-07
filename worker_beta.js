@@ -1,6 +1,7 @@
 /**
  * RSROLEPLAY Engine - Cloudflare Workers + D1
  * Auto-Installing Serverless Version
+ * This is a beta version, so expect broken features, bad interface design and glitchy bug. Report bugs in github issue tab is much appreciated.
  */
 
 // ── CONSTANTS ────────────────────────────────────────────────────────
