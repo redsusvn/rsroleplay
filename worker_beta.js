@@ -1,7 +1,6 @@
 /**
  * RSROLEPLAY Engine - Cloudflare Workers + D1
  * Auto-Installing Serverless Version
- * This is a beta version, so expect broken features, bad interface design and glitchy bug. Report bugs in github issue tab is much appreciated.
  */
 
 // ── CONSTANTS ────────────────────────────────────────────────────────
@@ -305,7 +304,7 @@ function cacheDrop(prefix) {
 }
 
 // Bumped on every deploy so browsers revalidate the HTML shell cheaply.
-const APP_BUILD = '2026-12-08-v15-rp20';
+const APP_BUILD = '2026-12-22-v15-rp22';
 const HTML_CACHE_CONTROL = 'private, max-age=0, must-revalidate';
 let _appHTML = null, _setupHTML = null;
 const _hasUsersMap = new WeakMap();
@@ -4900,7 +4899,7 @@ case 'testKey': {
           if (op === 'new') {
             const label     = str(body.label, 100) ?? 'New Session';
             const personaId = typeof body.persona_id === 'string' && body.persona_id.trim() ? body.persona_id.trim() : null;
-            const rpMode    = ['plain', 'standard', 'companion', 'group'].includes(body.rp_mode) ? body.rp_mode : 'standard';
+            const rpMode    = ['plain', 'standard', 'companion', 'group'].includes(body.rp_mode) ? body.rp_mode : 'plain';
             const id = generateId();
             await db.insert('chat_sessions', { id, label, persona_id: personaId, rp_mode: rpMode, created_at: Date.now() });
             const bot = personaId
@@ -11479,7 +11478,10 @@ html{ font-size:calc(16px * var(--ui-scale)) }
   #header-persona-btn{ min-width:0; max-width:100% }
   #header-persona-btn>div:last-child{ min-width:0; overflow:hidden }
   .hdr-tools{ gap:4px; flex-shrink:0; margin-left:4px }
-  #qm-btn{ display:none !important }
+  :root:not([data-rp-mode="plain"]) #qm-btn{ display:none !important }
+  #qm-btn{ padding:5px 8px }
+  .qm-label{ max-width:4.8rem }
+  .qm-chev{ display:none }
   #sync-chat-btn, #rp-studio-btn{ padding:5px 8px }
   #header-name{ max-width:min(42vw, 175px) }
   .mq{ max-width:min(42vw, 175px) }
@@ -19166,9 +19168,9 @@ async function toggleSessionRpMode(targetSid){
 }
 async function newSession(){
     const label=prompt('Session name:','New Session '+new Date().toLocaleTimeString());if(!label)return;
-    const res=await api('manageSessions',{op:'new',label,persona_id:S.currentPersonaId,rp_mode:S.rpMode||'standard'});
+    const res=await api('manageSessions',{op:'new',label,persona_id:S.currentPersonaId,rp_mode:'plain'});
     if(!res || !res.success){ toast(srvErr((res&&res.error)||'Failed to create session')); return; }
-    S.sessions.push({id:res.session_id,label:res.label,persona_id:S.currentPersonaId,user_persona_id:null,rp_mode:res.rp_mode||'standard'});
+    S.sessions.push({id:res.session_id,label:res.label,persona_id:S.currentPersonaId,user_persona_id:null,rp_mode:res.rp_mode||'plain'});
     await switchSession(res.session_id);
     renderSessionsList();
     toast('New session created!');
@@ -20538,6 +20540,7 @@ function paintSidecarTags(){
 
 function applyRpModeUI(){
   const isPlain = S.rpMode === 'plain';
+  document.documentElement.dataset.rpMode = isPlain ? 'plain' : 'deep';
   $('rp-studio-btn')?.classList.toggle('hf', isPlain);
   if(isPlain){
     const modal = $('rp-studio-modal');
